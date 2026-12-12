@@ -1,10 +1,12 @@
-
 name: Build APK
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -28,13 +30,76 @@ jobs:
           unzip -q AttendanceTrackerAdMob-Diagnostics.zip -d source
           test -f source/AttendanceTrackerApk/settings.gradle
 
-      - name: Build release APK
-        working-directory: source/AttendanceTrackerApk
-        run: gradle assembleRelease --no-daemon
+      - name: Prepare and validate release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/attendance-release.jks
+        run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing GitHub Actions secret: $name. Follow .github/RELEASE_SIGNING.md."
+              exit 1
+            fi
+          done
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_PATH"
+          test -s "$ANDROID_KEYSTORE_PATH"
+          keytool -list -keystore "$ANDROID_KEYSTORE_PATH" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null
+          echo "Release keystore and alias validated."
 
-      - name: Upload APK
+      - name: Build signed release APK
+        working-directory: source/AttendanceTrackerApk
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/attendance-release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/signing.init.gradle" <<'GRADLE'
+          gradle.projectsEvaluated {
+            rootProject.allprojects { p ->
+              if (p.plugins.hasPlugin("com.android.application")) {
+                def androidExt = p.extensions.getByName("android")
+                def signing = androidExt.signingConfigs.findByName("ciRelease")
+                if (signing == null) {
+                  signing = androidExt.signingConfigs.create("ciRelease")
+                }
+                signing.storeFile = new File(System.getenv("ANDROID_KEYSTORE_PATH"))
+                signing.storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                signing.keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                signing.keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+                androidExt.buildTypes.getByName("release").signingConfig = signing
+              }
+            }
+          }
+          GRADLE
+          gradle -I "$RUNNER_TEMP/signing.init.gradle" assembleRelease --no-daemon
+          APK_SOURCE="$(find app/build/outputs/apk/release -type f -name '*.apk' -print -quit)"
+          if [ -z "$APK_SOURCE" ]; then
+            echo "::error::Gradle completed but no release APK was found."
+            exit 1
+          fi
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -type f -name apksigner 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::Android apksigner was not found on the runner."
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose --print-certs "$APK_SOURCE"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$APK_SOURCE" "$GITHUB_WORKSPACE/dist/app-release.apk"
+
+      - name: Upload signed APK
         uses: actions/upload-artifact@v4
         with:
-          name: AttendanceTracker-APK
-          path: source/AttendanceTrackerApk/app/build/outputs/apk/release/*.apk
+          name: AttendanceTracker-Signed-APK
+          path: dist/app-release.apk
           if-no-files-found: error
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "${{ runner.temp }}/attendance-release.jks" "${{ runner.temp }}/signing.init.gradle"
